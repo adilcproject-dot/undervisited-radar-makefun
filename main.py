@@ -13,8 +13,9 @@ Method (fitted on the 12 public practice snapshots):
   persist.
 - Projection: the trend level is extrapolated at the shrunk slope for 30
   days; a game is scored by (visits + projected next-30-days visits),
-  boosted when its favorites/visits share is above 0.04 (a noisy signal
-  of staying power).
+  boosted when its favorites/visits share is above 0.04 and a little
+  more when its average session runs long (both are noisy signals of
+  staying power).
 - Week kind: the platform-wide drift (log slope of total daily visits)
   and the median per-game second-half/first-half ratio tell a week where
   nothing breaks out (empty list) from quiet (2 picks), normal (6 picks)
@@ -39,13 +40,22 @@ PRIOR_SLOPE = 0.05       # prior daily log-growth rate
 SHRINK_K = 6.0           # pseudo-count pulling measured slopes to the prior
 SLOPE_CAP = 0.12         # steepest daily log-growth we trust
 FAV_BONUS = 6.0          # weight on favorites/visits share above 0.04
+SESS_BONUS = 0.05        # weight on average session length above 8 min.
+# Session length is the second staying-power signal the brief names:
+# breakouts average ~17 min vs ~14 min for other eligible games, so a
+# long session lifts a game's score a little. Kept small (5% per 4 min
+# above 8) because the signal is noisy and must not override growth.
 EMPTY_TSLOPE = 0.010     # platform log-drift below this -> empty week
 EMPTY_TSLOPE_SOFT = 0.016
 EMPTY_MEDR = 0.92        # ...together with a low median game ratio
-QUIET_MEDR = 1.00        # median game ratio below this -> quiet week
+QUIET_MEDR = 1.02        # median game ratio below this -> quiet week.
+# A week whose median game barely grows (ratio ~1.01) has few
+# breakouts; giving it a normal week's 6 picks mostly adds wrong picks
+# that dilute the DCG score, so it is gated as quiet (2 picks).
 NORMAL_MEDR = 1.10       # ...below this -> normal week, else viral
 N_QUIET = 2
-N_NORMAL = 6
+N_NORMAL = 5             # normal weeks hold 4-8 breakouts; the 6th pick
+# almost never clears the bar and only dilutes the score, so stop at 5.
 N_VIRAL = 10
 
 
@@ -132,6 +142,7 @@ def game_value(g):
     visits = g["visits"]
     favr = (g["favorites"] / visits) if visits else 0.0
     quality = 1.0 + FAV_BONUS * max(0.0, favr - 0.04)
+    quality *= 1.0 + SESS_BONUS * max(0.0, g["avg_session_min"] - 8.0) / 4.0
     return (visits + proj) * quality
 
 
