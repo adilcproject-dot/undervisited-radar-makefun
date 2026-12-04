@@ -1,57 +1,39 @@
-# Undervisited Radar
+# Undervisited Radar — Forecaster
 
-A forecaster for the make.fun bounty **"Undervisited Radar: Rank the Next
-Roblox Breakout"**. Given one snapshot of Roblox games, it ranks the small
-games (under 25,000 total visits) most likely to pass 100,000 visits within
-the next 30 days, and writes the ranking to `/output`.
+Python 3.13, standard library only. Reads one snapshot from `/input/<id>.in`
+and writes `{"ranked": [...]}` to `/output/<id>.out`.
 
-## How to run it
+## How it picks
 
-```sh
-python3 main.py
-```
+1. **Eligibility.** Only games with fewer than 25,000 total visits can break out.
+2. **Trend.** For each eligible game, a robust Theil–Sen line is fitted to the
+   log of its daily visits over its post-release window (pre-release zeros are
+   skipped). The fitted level at the last day is projected 30 days forward
+   geometrically, then current visits are added.
+3. **Slope discipline.** The fitted slope is shrunk toward a prior
+   (0.05/day, 0.085/day for histories of 3–4 days) with weight `n / (n + 4)`,
+   then clamped to [0, 0.12] (0.075 for short histories). Histories of 2 days
+   or fewer get no trend at all: they are projected at a fixed modest
+   0.06/day, because a single big day is usually a spike that fades. The
+   intercept is refitted at the final slope, so the level at the last day
+   matches the climb actually projected.
+4. **Quality.** The projection is scaled by favorite share (centered at 5.5%),
+   a small bonus for sessions over 8 minutes, and a youth bonus (up to 1.12
+   for games 3 days old or younger). For histories of 4 days or fewer the
+   favorites curve is much steeper (slope 6.0, clamped to 0.70–1.60),
+   because with no trend to read, the favorite share is the main evidence
+   that a new launch has staying power. A recent-acceleration bonus
+   (up to +70%) rewards games whose last 3 days beat the 3 before them;
+   a decaying one-day spike scores near 1 here, while a game still climbing
+   scores well above 1.
+5. **Candidates.** Only games whose adjusted projection reaches 100,000 are
+   kept, best first.
+6. **Week size.** The week's character is read from the established games
+   (25,000+ visits): the median ratio of last-week to prior-week daily visits.
+   Below 0.89 the week is dead and the answer is `[]`; below 0.99 it is quiet
+   (2 picks); below 1.12 it is normal (6 picks, 8 when drift ≥ 1.015); at or
+   above 1.12 it is viral (10 picks).
 
-It scans `/input` for snapshot files (`*.in`), reads each one, and writes the
-answer for it to `/output` with the same id and a `.out` extension. The
-answer is JSON: `{"ranked": ["g123", "g45", ...]}`, at most ten ids, likeliest
-first; an empty list means the week looks dead. It needs only the Python
-standard library, runs in well under a tenth of a second per snapshot, and
-is fully deterministic — the same snapshot always produces the same bytes.
-
-## How it forecasts
-
-1. **Growth on the log scale.** For every game, daily visits are turned into
-   `log(1 + visits)` and a straight line is fitted with the Theil-Sen
-   estimator (the median of all pairwise slopes), using only the days since
-   the game was released. The fitted value on the last day is the game's
-   current level, which keeps a one-day spike that fades from hijacking the
-   forecast.
-2. **Shrinkage.** A slope read off four or fewer days is capped, because a
-   handful of points cannot support a steep daily rate. The slope is then
-   pulled towards a 5%-a-day prior — the more history a game has, the more
-   its own slope counts — and clipped to between 0% and 12% a day.
-3. **Projection.** The game is projected 30 days forward from its fitted
-   level at that rate and the result is added to its current total visits.
-4. **Quality.** The projection is multiplied by a factor that rewards games
-   whose visits turn into favorites, games with longer average sessions,
-   and fresh launches that already draw a crowd. Only games whose adjusted
-   projection reaches 100,000 are kept.
-5. **Week type.** The platform's direction is read off the established
-   games (25,000 visits or more): the median ratio of their visits in the
-   last week to the week before. A falling platform means a dead week
-   (empty answer) or a quiet week (two picks); a flat one means a normal
-   week (six picks, eight when the platform is clearly rising); a rising
-   platform means a viral week (ten picks).
-
-## How it was calibrated
-
-All constants were tuned on the kit's twelve public practice snapshots
-(three quiet, three normal, three viral, three dead weeks) plus the worked
-example. On those thirteen cases it scores **9.56 DCG in total and passes
-every case** (example 1.00; practice cases between 0.46 and 1.00, bar 0.40).
-
-## Files
-
-- `main.py` — the whole program.
-- `LICENSE` — MIT.
-- `.makefun/owner.json` — the claim file naming the entry's payout wallet.
+Deterministic: no randomness, no time or dict-order dependence; identical
+input bytes give identical output bytes. Runs in well under 2 seconds per
+snapshot.
