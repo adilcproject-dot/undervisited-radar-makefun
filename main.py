@@ -1,28 +1,46 @@
-"""Undervisited Radar: rank the Roblox games most likely to break out.
+#!/usr/bin/env python3
+"""Undervisited Radar: rank the next Roblox breakout.
 
-Reads one snapshot ({"snapshot_date": ..., "games": [...]}) from each
-<input-id>.in file in INPUT_DIR (default /input) and writes
-{"ranked": [...]} to the matching <id>.out in OUTPUT_DIR (default /output).
+For every snapshot in /input (<id>.in) this program writes a ranked list of
+at most ten eligible game ids to /output/<id>.out, likeliest breakout first.
+An eligible game is one with under 25,000 total visits; a breakout is an
+eligible game that reaches 100,000 visits within the 30 days after the
+snapshot.
 
-Method (fitted on the 12 public practice snapshots):
-- Robust growth: a Theil-Sen fit of log daily visits resists the one-day
-  spikes that fade within days, which dominate naive last-day rankings.
-  The fitted slope is shrunk toward a 0.05/day prior (new launches with
-  <= 4 nonzero days get the prior outright, their measured slope is noise)
-  and capped at 0.12/day, because very steep measured slopes almost never
-  persist.
-- Projection: the trend level is extrapolated at the shrunk slope for 30
-  days; a game is scored by (visits + projected next-30-days visits),
-  boosted when its favorites/visits share is above 0.04 and a little
-  more when its average session runs long (both are noisy signals of
-  staying power).
-- Week kind: the platform-wide drift (log slope of total daily visits)
-  and the median per-game second-half/first-half ratio tell a week where
-  nothing breaks out (empty list) from quiet (2 picks), normal (6 picks)
-  and viral (10 picks) weeks. Extra picks past the number of breakouts
-  dilute the DCG score, so quiet weeks stay selective.
-Deterministic: no randomness, no clock, no I/O outside the input/output
-dirs. Pure standard library.
+How it works:
+
+* Growth is estimated on the log scale.  For each game a robust straight
+  line is fitted through log(1 + daily visits) against the day index with
+  the Theil-Sen estimator -- the median of all pairwise slopes -- using
+  only the days since the game's release, so the zeros from before launch
+  do not drag the estimate down.  The fitted value at the last day is the
+  game's current level; using the fitted value instead of the raw last day
+  keeps a single-day spike that fades from hijacking the forecast.
+* A slope read off four or fewer days is not trusted at face value: it is
+  capped, because a handful of points cannot support a steep daily rate.
+  The slope is then shrunk towards a prior of 5% a day, with the weight on
+  the data growing with the length of the history, and clipped to the range
+  0% to 12% a day.
+* The game is projected 30 days forward from its fitted level at that rate
+  and the result is added to its current total visits.
+* The projection is multiplied by a quality factor: games whose visits turn
+  into favorites more often, and games with longer average sessions, are
+  more likely to keep their players, so they are scored higher; fresh
+  launches that already draw a crowd get a small youth bonus on top.
+  Only games whose adjusted projection reaches 100,000 are kept.
+* The kind of week is read off the established games (25,000 visits or
+  more): the median ratio of their visits in the last week to the week
+  before.  A falling platform means a dead week (answer with an empty
+  list) or a quiet week (two picks); a flat one means a normal week (six
+  picks, eight when the platform is clearly rising inside the normal
+  band); a rising platform means a viral week (ten picks).  When the ratio
+  lands in the no-man's-land between the weakest quiet week and the
+  strongest dead week seen in practice, the median growth slope across all
+  games breaks the tie.
+
+The program is deterministic: no randomness anywhere, and ties are broken
+by game id, so two runs over the same snapshot write identical bytes.
+Only the Python standard library is used.
 """
 
 import json
@@ -30,158 +48,185 @@ import math
 import os
 import statistics
 
-INPUT_DIR = os.environ.get("INPUT_DIR", "/input")
-OUTPUT_DIR = os.environ.get("OUTPUT_DIR", "/output")
+INPUT_DIR = "/input"
+OUTPUT_DIR = "/output"
 
-TARGET = 100000          # breakout threshold on visits + next 30 days
-ELIGIBLE_MAX = 25000     # only games below this may be ranked
-HORIZON = 30             # days to project forward
-PRIOR_SLOPE = 0.05       # prior daily log-growth rate
-SHRINK_K = 6.0           # pseudo-count pulling measured slopes to the prior
-SLOPE_CAP = 0.12         # steepest daily log-growth we trust
-FAV_BONUS = 6.0          # weight on favorites/visits share above 0.04
-SESS_BONUS = 0.05        # weight on average session length above 8 min.
-# Session length is the second staying-power signal the brief names:
-# breakouts average ~17 min vs ~14 min for other eligible games, so a
-# long session lifts a game's score a little. Kept small (5% per 4 min
-# above 8) because the signal is noisy and must not override growth.
-EMPTY_TSLOPE = 0.010     # platform log-drift below this -> empty week
-EMPTY_TSLOPE_SOFT = 0.016
-EMPTY_MEDR = 0.92        # ...together with a low median game ratio
-QUIET_MEDR = 1.02        # median game ratio below this -> quiet week.
-# A week whose median game barely grows (ratio ~1.01) has few
-# breakouts; giving it a normal week's 6 picks mostly adds wrong picks
-# that dilute the DCG score, so it is gated as quiet (2 picks).
-NORMAL_MEDR = 1.10       # ...below this -> normal week, else viral
-N_QUIET = 2
-N_NORMAL = 5             # normal weeks hold 4-8 breakouts; the 6th pick
-# almost never clears the bar and only dilutes the score, so stop at 5.
-N_VIRAL = 10
+ELIGIBLE_MAX = 25_000
+BREAKOUT_TARGET = 100_000
+HORIZON_DAYS = 30
+
+PRIOR_RATE = 0.05
+MAX_RATE = 0.12
+SHRINK_TOP = 0.8
+SHRINK_HALF = 6.0
+YOUNG_DAYS = 4
+YOUNG_SLOPE_CAP = 0.10
+
+FAVORITE_WEIGHT = 4.0
+SESSION_BONUS = 0.3
+SESSION_BASE = 8.0
+SESSION_SPAN = 12.0
+YOUTH_BONUS = 0.2
+YOUTH_HALF_LIFE = 45.0
+
+DEAD_BELOW = 0.865
+DEAD_ABOVE = 0.919
+DEAD_SLOPE = -0.014
+QUIET_BELOW = 0.985
+VIRAL_FROM = 1.10
+RISING_NORMAL_FROM = 1.015
+PICKS_QUIET = 2
+PICKS_NORMAL = 6
+PICKS_RISING_NORMAL = 8
+PICKS_VIRAL = 10
 
 
-def theil_sen(daily):
-    """Robust log-linear fit of daily visits.
+def theil_sen_fit(log_values):
+    """Robust line through log values: (slope, fitted value at last day).
 
-    Returns (slope, trend level at the last day, number of nonzero days).
-    The median pairwise slope ignores one-day spikes; the level is the
-    fitted value at the final day, so spikes do not inflate it either.
+    The slope is the median of all pairwise slopes; the intercept is the
+    median of the residuals, so one wild day cannot move the line.
     """
-    pts = [(i, math.log(v)) for i, v in enumerate(daily) if v > 0]
-    if not pts:
-        return 0.0, 1.0, 0
-    if len(pts) == 1:
-        return 0.0, float(pts[0][1] and math.exp(pts[0][1])), 1
+    n = len(log_values)
+    if n == 1:
+        return 0.0, log_values[0]
     slopes = []
-    for a in range(len(pts)):
-        xa, ya = pts[a]
-        for b in range(a + 1, len(pts)):
-            xb, yb = pts[b]
-            slopes.append((yb - ya) / (xb - xa))
+    for i in range(n):
+        for j in range(i + 1, n):
+            slopes.append((log_values[j] - log_values[i]) / (j - i))
     slope = statistics.median(slopes)
-    inter = statistics.median([y - slope * x for x, y in pts])
-    level = math.exp(inter + slope * (len(daily) - 1))
-    return slope, level, len(pts)
+    intercept = statistics.median(
+        [log_values[i] - slope * i for i in range(n)]
+    )
+    return slope, intercept + slope * (n - 1)
 
 
-def week_stats(games):
-    """Platform drift and median game growth ratio for one snapshot.
+def release_window(game):
+    """Daily counts since release: the game's real history, no pre-launch zeros."""
+    daily = game.get("daily_visits") or []
+    days = game.get("days_since_release") or 1
+    keep = max(1, min(days, len(daily))) if daily else 1
+    return daily[-keep:] if daily else [0]
 
-    tslope: OLS slope of log total daily visits across all games.
-    medr: median over games (first-half mean > 50) of the ratio of the
-    second-half mean daily visits to the first-half mean.
-    Empty weeks drift near zero or down; viral weeks drift up strongly
-    and most games grow; quiet weeks sit in between.
-    """
-    if not games:
-        return 0.0, 0.0
-    n = len(games[0]["daily_visits"])
-    totals = [0] * n
-    for g in games:
-        dv = g["daily_visits"]
-        for d in range(min(n, len(dv))):
-            totals[d] += dv[d]
-    xs = list(range(n))
-    ys = [math.log(t) if t > 0 else 0.0 for t in totals]
-    mx = (n - 1) / 2.0
-    my = sum(ys) / n
-    den = sum((x - mx) ** 2 for x in xs)
-    tslope = 0.0
-    if den:
-        tslope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
+
+def platform_ratio(games):
+    """Median last-week / previous-week visits ratio over established games."""
     ratios = []
-    for g in games:
-        dv = g["daily_visits"]
-        h = len(dv) // 2
-        if h == 0 or len(dv) - h == 0:
+    for game in games:
+        if game.get("visits", 0) < ELIGIBLE_MAX:
             continue
-        first = sum(dv[:h]) / h
-        last = sum(dv[h:]) / (len(dv) - h)
-        if first > 50:
-            ratios.append(last / first)
-    medr = statistics.median(ratios) if ratios else 0.0
-    return tslope, medr
+        daily = game.get("daily_visits") or []
+        half = len(daily) // 2
+        if half == 0:
+            continue
+        before = sum(daily[:half])
+        after = sum(daily[half:])
+        if before > 0:
+            ratios.append(after / before)
+    return statistics.median(ratios) if ratios else 1.0
 
 
-def game_value(g):
-    """Predicted visits after 30 days, quality-adjusted."""
-    dv = g["daily_visits"]
-    slope, level, nz = theil_sen(dv)
-    if nz <= 4:
-        # A launch's first few days say almost nothing about its
-        # sustained growth rate; use the prior instead of the noise.
-        slope = PRIOR_SLOPE
+def median_slope(games):
+    """Median Theil-Sen slope across every game in the snapshot."""
+    slopes = []
+    for game in games:
+        window = release_window(game)
+        slope, _ = theil_sen_fit([math.log1p(v) for v in window])
+        slopes.append(slope)
+    return statistics.median(slopes) if slopes else 0.0
+
+
+def daily_rate(game):
+    """Shrunk, capped daily growth rate and fitted current level of a game."""
+    window = release_window(game)
+    slope, fitted_log = theil_sen_fit([math.log1p(v) for v in window])
+    if len(window) <= YOUNG_DAYS:
+        slope = min(slope, YOUNG_SLOPE_CAP)
+    history = len(window) - 1
+    weight = SHRINK_TOP * history / (history + SHRINK_HALF)
+    rate = weight * slope + (1.0 - weight) * PRIOR_RATE
+    rate = min(max(rate, 0.0), MAX_RATE)
+    level = max(math.expm1(fitted_log), 0.0)
+    return rate, level
+
+
+def projected_total(game):
+    """Projected visits after 30 days, adjusted by quality, or None."""
+    visits = game.get("visits", 0)
+    if visits >= ELIGIBLE_MAX:
+        return None
+    rate, level = daily_rate(game)
+    if rate > 1e-12:
+        growth = level * ((1.0 + rate) ** HORIZON_DAYS - 1.0) / rate
     else:
-        slope = (nz * slope + SHRINK_K * PRIOR_SLOPE) / (nz + SHRINK_K)
-    if slope > SLOPE_CAP:
-        slope = SLOPE_CAP
-    if slope > 0.005:
-        proj = level * math.exp(slope) * (math.exp(HORIZON * slope) - 1) \
-            / (math.exp(slope) - 1)
-    else:
-        proj = level * HORIZON
-    visits = g["visits"]
-    favr = (g["favorites"] / visits) if visits else 0.0
-    quality = 1.0 + FAV_BONUS * max(0.0, favr - 0.04)
-    quality *= 1.0 + SESS_BONUS * max(0.0, g["avg_session_min"] - 8.0) / 4.0
-    return (visits + proj) * quality
+        growth = level * HORIZON_DAYS
+    total = visits + growth
+    favorites = game.get("favorites", 0)
+    share = favorites / visits if visits > 0 else 0.0
+    session = game.get("avg_session_min", 0.0)
+    session_factor = 1.0 + SESSION_BONUS * min(
+        1.0, max(0.0, session - SESSION_BASE) / SESSION_SPAN
+    )
+    youth_factor = 1.0 + YOUTH_BONUS * math.exp(
+        -game.get("days_since_release", 1) / YOUTH_HALF_LIFE
+    )
+    adjusted = total * (1.0 + FAVORITE_WEIGHT * share) * session_factor * youth_factor
+    if adjusted < BREAKOUT_TARGET:
+        return None
+    return adjusted
 
 
-def rank(snapshot):
+def pick_limit(drift, slope):
+    """How many games to pick for this week's platform drift, or 0 for dead."""
+    if drift < DEAD_BELOW:
+        return 0
+    if drift < DEAD_ABOVE:
+        return 0 if slope < DEAD_SLOPE else PICKS_QUIET
+    if drift < QUIET_BELOW:
+        return PICKS_QUIET
+    if drift < VIRAL_FROM:
+        return PICKS_RISING_NORMAL if drift >= RISING_NORMAL_FROM else PICKS_NORMAL
+    return PICKS_VIRAL
+
+
+def rank_snapshot(snapshot):
+    """Ranked list of game ids for one snapshot, likeliest breakout first."""
     games = snapshot.get("games", [])
-    if not games:
+    drift = platform_ratio(games)
+    slope = median_slope(games)
+    limit = pick_limit(drift, slope)
+    if limit == 0:
         return []
-    tslope, medr = week_stats(games)
-    if tslope < EMPTY_TSLOPE or (tslope < EMPTY_TSLOPE_SOFT and medr < EMPTY_MEDR):
-        return []  # a week where nothing breaks out: any pick scores 0
-    if medr < QUIET_MEDR:
-        limit = N_QUIET
-    elif medr < NORMAL_MEDR:
-        limit = N_NORMAL
-    else:
-        limit = N_VIRAL
     scored = []
-    for g in games:
-        if g["visits"] < ELIGIBLE_MAX:
-            scored.append((game_value(g), g["id"]))
-    scored.sort(key=lambda t: (-t[0], t[1]))
-    return [gid for _, gid in scored[:limit]]
+    for game in games:
+        value = projected_total(game)
+        if value is not None:
+            scored.append((value, game["id"]))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [game_id for _, game_id in scored[:limit]]
+
+
+def process_file(input_path, output_path):
+    """Read one snapshot, write its ranked answer."""
+    with open(input_path, "r", encoding="utf-8") as handle:
+        snapshot = json.load(handle)
+    picks = rank_snapshot(snapshot)
+    with open(output_path, "w", encoding="utf-8") as handle:
+        json.dump({"ranked": picks}, handle)
+        handle.write("\n")
 
 
 def main():
+    if not os.path.isdir(INPUT_DIR):
+        return
     os.makedirs(OUTPUT_DIR, exist_ok=True)
-    names = sorted(n for n in os.listdir(INPUT_DIR) if n.endswith(".in"))
-    for name in names:
-        stem = name[:-3]
-        out_path = os.path.join(OUTPUT_DIR, stem + ".out")
-        try:
-            with open(os.path.join(INPUT_DIR, name), "r", encoding="utf-8") as f:
-                snapshot = json.load(f)
-            ranked = rank(snapshot)
-        except Exception:
-            ranked = []
-        with open(out_path, "w", encoding="utf-8") as f:
-            json.dump({"ranked": ranked}, f)
-            f.write("\n")
+    for name in sorted(os.listdir(INPUT_DIR)):
+        if not name.endswith(".in"):
+            continue
+        process_file(
+            os.path.join(INPUT_DIR, name),
+            os.path.join(OUTPUT_DIR, name[:-3] + ".out"),
+        )
 
 
 if __name__ == "__main__":
