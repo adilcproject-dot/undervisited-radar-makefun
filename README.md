@@ -1,27 +1,28 @@
-# Undervisited Radar — forecaster
+# Undervisited Radar
 
-Python 3.13, standard library only. Reads one snapshot from
-`/input/<id>.in`, writes `{"ranked": [...]}` to `/output/<id>.out`.
+Predicts which eligible Roblox games (under 25,000 visits) will pass
+100,000 visits within 30 days, ranked likeliest first.
 
-## How it picks
+## How it works
 
-1. **Week type.** From established games (≥ 25,000 visits): the median
-   ratio of last-week over previous-week daily visits. Below 0.89 the week
-   is dead → empty list. Below 0.985 it is quiet → 2 picks. Below 1.10 it
-   is normal → 6 picks (8 when the drift is at least 1.015). At or above
-   1.10 it is viral → 10 picks.
-2. **Trend.** For each eligible game (< 25,000 visits) a robust Theil–Sen
-   fit on log daily visits over its post-release window only. The level is
-   read off the fitted line on the last day (intercept refit at the final
-   slope). The slope is shrunk toward a 0.05/day prior and clamped to
-   [0, 0.12]; histories of ≤ 4 days get tighter caps (0.075–0.10) and ≤ 2
-   days use a fixed 0.06/day slope.
-3. **Projection.** Geometric 30-day projection from the fitted level plus
-   current visits, scaled by quality signals: favorites share (steeper
-   curve for short histories), average session length above 8 minutes,
-   young age, and recent acceleration (last 3 days vs the 3 before).
-4. **Cut.** Only games whose adjusted projection reaches 100,000 visits
-   are kept, ranked best first.
+- **Trend:** for each eligible game, a robust Theil–Sen fit on log daily
+  visits over its post-release window. The slope is shrunk toward a
+  0.05/day prior and clamped to [0, 0.12] (tighter, 0.09, for histories
+  of 4 days or fewer); the level is the fitted value on the last day.
+- **Projection:** the fitted level grows geometrically for 30 days and is
+  added to current visits.
+- **Quality:** the projection is scaled by favorites share, a bonus for
+  average sessions over 8 minutes, a bonus for young games, and a bonus
+  for recent acceleration (last 3 days vs the 3 before). Only adjusted
+  projections of 100,000 or more are kept.
+- **Week type:** the median last-week / prior-week visit ratio of
+  established games sets how many picks to list — dead weeks list none,
+  quiet weeks 2, normal weeks 6 (8 when the drift is at least 1.015),
+  viral weeks 10.
 
-Deterministic: no randomness, no clock, no network. Runs in well under
-the 2-second cap per case.
+## Running
+
+`main.py` reads the snapshot from `/input/<id>.in` and writes
+`{"ranked": [...]}` to `/output/<id>.out` (paths may also be given as
+arguments). Python 3.13 standard library only; deterministic; well
+inside the 2-second cap per case.
